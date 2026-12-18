@@ -37,6 +37,7 @@
   <div class="spacer"></div>
   <button class="big primary" id="btnCam">📷 Камера<br><small>на этом телефоне стоит камера</small></button>
   <button class="big" id="btnView">👁 Смотреть<br><small>смотреть чужую камеру по коду</small></button>
+  <button id="btnDiag">🔧 Проверка сети</button>
   <div class="spacer"></div>
 </div>
 
@@ -66,6 +67,13 @@
   <div class="status" id="viewStatus"></div>
 </div>
 
+<!-- Проверка сети -->
+<div id="diag" class="screen">
+  <div class="top"><button id="diagBack">←</button><b>Проверка сети</b></div>
+  <button class="primary" id="diagRun">Запустить проверку</button>
+  <pre id="diagOut" style="white-space:pre-wrap;font:16px/1.7 system-ui,sans-serif;margin:0"></pre>
+</div>
+
 <script src="peerjs.min.js"></script>
 <script>
 (function () {
@@ -92,7 +100,7 @@
 
   function $(id) { return document.getElementById(id); }
   function show(name) {
-    ['home', 'cam', 'view'].forEach(function (n) { $(n).classList.toggle('active', n === name); });
+    ['home', 'cam', 'view', 'diag'].forEach(function (n) { $(n).classList.toggle('active', n === name); });
     current = name;
   }
   var current = 'home';
@@ -390,6 +398,51 @@
     startView(code);
   };
 
+  // ================= Проверка сети =================
+  function withTimeout(p, ms) {
+    return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej(new Error('таймаут')); }, ms); })]);
+  }
+  function httpTest(url) {
+    var t = Date.now();
+    return withTimeout(fetch(url, { mode: 'no-cors', cache: 'no-store' }), 7000).then(
+      function () { return '✅ ' + (Date.now() - t) + ' мс'; },
+      function (e) { return '❌ недоступен (' + e.message + ')'; });
+  }
+  function iceTest(urls, want, user, cred) {
+    return new Promise(function (resolve) {
+      var t = Date.now(), done = false, pc;
+      function fin(r) { if (done) return; done = true; try { pc.close(); } catch (e) {} resolve(r); }
+      var srv = { urls: urls };
+      if (user) { srv.username = user; srv.credential = cred; }
+      try { pc = new RTCPeerConnection({ iceServers: [srv] }); } catch (e) { fin('❌ ' + e.message); return; }
+      pc.createDataChannel('x');
+      pc.onicecandidate = function (e) {
+        if (e.candidate && e.candidate.candidate.indexOf(' typ ' + want) > -1) fin('✅ ' + (Date.now() - t) + ' мс');
+      };
+      pc.createOffer().then(function (o) { return pc.setLocalDescription(o); });
+      setTimeout(function () { fin('❌ нет ответа'); }, 8000);
+    });
+  }
+  $('diagRun').onclick = async function () {
+    var out = $('diagOut');
+    var tests = [
+      ['Интернет (cloudflare.com)', function () { return httpTest('https://www.cloudflare.com/cdn-cgi/trace'); }],
+      ['Сервер знакомства PeerJS', function () { return httpTest('https://0.peerjs.com/'); }],
+      ['STUN Google', function () { return iceTest('stun:stun.l.google.com:19302', 'srflx'); }],
+      ['STUN Cloudflare', function () { return iceTest('stun:stun.cloudflare.com:3478', 'srflx'); }],
+      ['TURN порт 80', function () { return iceTest(['turn:openrelay.metered.ca:80'], 'relay', 'openrelayproject', 'openrelayproject'); }],
+      ['TURN порт 443 (TCP)', function () { return iceTest(['turn:openrelay.metered.ca:443?transport=tcp'], 'relay', 'openrelayproject', 'openrelayproject'); }]
+    ];
+    out.textContent = 'Проверяю…\n\n';
+    $('diagRun').disabled = true;
+    for (var i = 0; i < tests.length; i++) {
+      var r = await tests[i][1]();
+      out.textContent += tests[i][0] + ':\n' + r + '\n\n';
+    }
+    out.textContent += 'Готово. Сделайте скриншот и отправьте разработчику.';
+    $('diagRun').disabled = false;
+  };
+
   // ================= Навигация =================
   $('btnCam').onclick = startCam;
   $('btnView').onclick = function () {
@@ -397,6 +450,8 @@
     var last = store('lastCode');
     if (last) $('codeInput').value = pretty(last);
   };
+  $('btnDiag').onclick = function () { show('diag'); };
+  $('diagBack').onclick = function () { show('home'); };
   $('camBack').onclick = function () { stopCam(); show('home'); };
   $('viewBack').onclick = function () { stopView(); show('home'); };
 
@@ -404,6 +459,7 @@
   window.goBack = function () {
     if (current === 'cam') { stopCam(); show('home'); return true; }
     if (current === 'view') { stopView(); show('home'); return true; }
+    if (current === 'diag') { show('home'); return true; }
     return false;
   };
 })();
