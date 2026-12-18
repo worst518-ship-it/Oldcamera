@@ -1,0 +1,7 @@
+.gradle/
+build/
+local.properties
+node_modules/
+.idea/
+*.iml
+app/src/main/assets/peerjs.min.js

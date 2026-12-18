@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OldCam</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #0f1115; color: #e8eaed; font-family: system-ui, sans-serif; }
+  .screen { display: none; height: 100%; flex-direction: column; padding: 16px; gap: 14px; }
+  .screen.active { display: flex; }
+  h1 { margin: 8px 0 0; font-size: 26px; }
+  p.sub { margin: 0; color: #9aa0a6; }
+  button { font: inherit; border: 0; border-radius: 14px; padding: 16px; background: #2a2f3a; color: #fff; }
+  button.big { font-size: 20px; padding: 28px 16px; }
+  button.primary { background: #3b82f6; }
+  button:active { opacity: .7; }
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; }
+  .code { font-size: 34px; letter-spacing: 3px; text-align: center; font-weight: 700; padding: 16px; background: #1a1d24; border-radius: 14px; user-select: all; }
+  input { font: inherit; font-size: 24px; text-align: center; letter-spacing: 2px; text-transform: uppercase; padding: 16px; border-radius: 14px; border: 1px solid #333945; background: #1a1d24; color: #fff; width: 100%; }
+  video { width: 100%; background: #000; border-radius: 14px; object-fit: contain; }
+  #preview { max-height: 38%; }
+  #remote { flex: 1; min-height: 0; }
+  .status { color: #9aa0a6; text-align: center; min-height: 22px; }
+  .top { display: flex; align-items: center; gap: 10px; }
+  .top button { padding: 10px 16px; }
+  .spacer { flex: 1; }
+</style>
+</head>
+<body>
+
+<!-- Главный экран -->
+<div id="home" class="screen active">
+  <h1>OldCam</h1>
+  <p class="sub">Камера из старого телефона, доступная из любой точки мира</p>
+  <div class="spacer"></div>
+  <button class="big primary" id="btnCam">📷 Камера<br><small>на этом телефоне стоит камера</small></button>
+  <button class="big" id="btnView">👁 Смотреть<br><small>смотреть чужую камеру по коду</small></button>
+  <div class="spacer"></div>
+</div>
+
+<!-- Режим камеры -->
+<div id="cam" class="screen">
+  <div class="top"><button id="camBack">←</button><b>Режим камеры</b></div>
+  <video id="preview" autoplay muted playsinline></video>
+  <p class="sub" style="text-align:center">Код для просмотра:</p>
+  <div class="code" id="camCode">…</div>
+  <div class="status" id="camStatus"></div>
+  <div class="row">
+    <button id="btnFlip">🔄 Камера</button>
+    <button id="btnMic">🎤 Звук: вкл</button>
+  </div>
+  <button id="btnNewCode">Новый код</button>
+</div>
+
+<!-- Режим просмотра -->
+<div id="view" class="screen">
+  <div class="top"><button id="viewBack">←</button><b>Просмотр</b></div>
+  <div id="connectBox">
+    <input id="codeInput" placeholder="КОД КАМЕРЫ" maxlength="9" autocapitalize="characters" autocomplete="off">
+    <br><br>
+    <button class="primary" id="btnConnect" style="width:100%">Подключиться</button>
+  </div>
+  <video id="remote" autoplay playsinline controls></video>
+  <div class="status" id="viewStatus"></div>
+</div>
+
+<script src="peerjs.min.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  // ---- Настройки (всё вшито, свой сервер не нужен) ----
+  // Сигнальный сервер: публичный бесплатный облачный PeerJS (по умолчанию).
+  // STUN: Google. TURN: бесплатный публичный Open Relay (на случай сложных сетей).
+  var ICE = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: ['turn:openrelay.metered.ca:80',
+               'turn:openrelay.metered.ca:443',
+               'turn:openrelay.metered.ca:443?transport=tcp'],
+        username: 'openrelayproject', credential: 'openrelayproject' }
+    ]
+  };
+  var PREFIX = 'oldcam-v1-';
+  var ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+  function $(id) { return document.getElementById(id); }
+  function show(name) {
+    ['home', 'cam', 'view'].forEach(function (n) { $(n).classList.toggle('active', n === name); });
+    current = name;
+  }
+  var current = 'home';
+
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+
+  function genCode() {
+    var out = '', arr = new Uint32Array(8);
+    (window.crypto || window.msCrypto).getRandomValues(arr);
+    for (var i = 0; i < 8; i++) out += ALPHABET[arr[i] % ALPHABET.length];
+    return out;
+  }
+  function pretty(code) { return (code.slice(0, 4) + '-' + code.slice(4)).toUpperCase(); }
+  function normalize(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+
+  // ================= РЕЖИМ КАМЕРЫ =================
+  var camPeer = null, camStream = null, camCode = null, camActive = false, camTimer = null;
+  var facing = 'environment', micOn = true;
+  var calls = [];
+
+  function camStatus(t) { $('camStatus').textContent = t; }
+
+  async function getStream(face) {
+    return navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: face }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } },
+      audio: true
+    });
+  }
+
+  async function startCam() {
+    show('cam');
+    camActive = true;
+    camCode = store('camCode') || (store('camCode', genCode()), store('camCode'));
+    $('camCode').textContent = pretty(camCode);
+    try {
+      if (!camStream) {
+        camStream = await getStream(facing);
+        $('preview').srcObject = camStream;
+      }
+    } catch (e) {
+      camStatus('Нет доступа к камере: ' + (e.message || e.name) + '. Разрешите камеру в настройках телефона.');
+      return;
+    }
+    registerCam();
+  }
+
+  function registerCam() {
+    if (!camActive) return;
+    cleanupPeer();
+    camStatus('Подключаюсь к сети…');
+    var p = new Peer(PREFIX + camCode, { config: ICE, debug: 0 });
+    camPeer = p;
+
+    p.on('open', function () { camStatus('Готово. Ждём зрителя. Код: ' + pretty(camCode)); });
+
+    p.on('connection', function (conn) {
+      conn.on('open', function () {
+        var call = p.call(conn.peer, camStream);
+        calls.push(call);
+        updateViewers();
+        var drop = function () {
+          calls = calls.filter(function (c) { return c !== call; });
+          updateViewers();
+        };
+        call.on('close', drop);
+        call.on('error', drop);
+        conn.on('close', function () { try { call.close(); } catch (e) {} drop(); });
+      });
+    });
+
+    p.on('disconnected', function () { try { p.reconnect(); } catch (e) {} });
+    p.on('error', function (e) {
+      // unavailable-id: прошлая сессия ещё не освободила код — повторим чуть позже
+      camStatus('Сеть недоступна (' + e.type + '). Повторяю…');
+      scheduleCamRetry();
+    });
+    p.on('close', scheduleCamRetry);
+  }
+
+  function scheduleCamRetry() {
+    if (!camActive) return;
+    clearTimeout(camTimer);
+    camTimer = setTimeout(registerCam, 4000);
+  }
+
+  function updateViewers() {
+    camStatus(calls.length ? ('Зрителей: ' + calls.length) : 'Готово. Ждём зрителя. Код: ' + pretty(camCode));
+  }
+
+  function cleanupPeer() {
+    calls.forEach(function (c) { try { c.close(); } catch (e) {} });
+    calls = [];
+    if (camPeer) { try { camPeer.destroy(); } catch (e) {} camPeer = null; }
+  }
+
+  function stopCam() {
+    camActive = false;
+    clearTimeout(camTimer);
+    cleanupPeer();
+    if (camStream) { camStream.getTracks().forEach(function (t) { t.stop(); }); camStream = null; }
+    $('preview').srcObject = null;
+  }
+
+  $('btnFlip').onclick = async function () {
+    if (!camStream) return;
+    facing = facing === 'environment' ? 'user' : 'environment';
+    try {
+      var ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+      var nt = ns.getVideoTracks()[0];
+      calls.forEach(function (c) {
+        var s = c.peerConnection && c.peerConnection.getSenders().filter(function (x) { return x.track && x.track.kind === 'video'; })[0];
+        if (s) s.replaceTrack(nt);
+      });
+      camStream.getVideoTracks().forEach(function (t) { t.stop(); camStream.removeTrack(t); });
+      camStream.addTrack(nt);
+      $('preview').srcObject = camStream;
+    } catch (e) { camStatus('Не удалось переключить камеру'); }
+  };
+
+  $('btnMic').onclick = function () {
+    micOn = !micOn;
+    if (camStream) camStream.getAudioTracks().forEach(function (t) { t.enabled = micOn; });
+    $('btnMic').textContent = '🎤 Звук: ' + (micOn ? 'вкл' : 'выкл');
+  };
+
+  $('btnNewCode').onclick = function () {
+    store('camCode', genCode());
+    camCode = store('camCode');
+    $('camCode').textContent = pretty(camCode);
+    registerCam();
+  };
+
+  // ================= РЕЖИМ ПРОСМОТРА =================
+  var vPeer = null, vActive = false, vTimer = null, vCode = null;
+
+  function vStatus(t) { $('viewStatus').textContent = t; }
+
+  function startView(code) {
+    vCode = code;
+    vActive = true;
+    store('lastCode', code);
+    $('connectBox').style.display = 'none';
+    connectView();
+  }
+
+  function connectView() {
+    if (!vActive) return;
+    teardownView();
+    vStatus('Подключаюсь…');
+    var p = new Peer(undefined, { config: ICE, debug: 0 });
+    vPeer = p;
+
+    p.on('open', function () {
+      var conn = p.connect(PREFIX + vCode, { reliable: true });
+      conn.on('open', function () { vStatus('Жду видео…'); });
+      conn.on('close', scheduleViewRetry);
+      conn.on('error', scheduleViewRetry);
+    });
+
+    p.on('call', function (call) {
+      call.answer();
+      call.on('stream', function (stream) {
+        var v = $('remote');
+        v.srcObject = stream;
+        var pl = v.play(); if (pl && pl.catch) pl.catch(function () {});
+        vStatus('Онлайн');
+      });
+      call.on('close', scheduleViewRetry);
+      call.on('error', scheduleViewRetry);
+    });
+
+    p.on('error', function (e) {
+      vStatus(e.type === 'peer-unavailable' ? 'Камера не в сети, пробую снова…' : 'Ошибка сети (' + e.type + '), пробую снова…');
+      scheduleViewRetry();
+    });
+    p.on('disconnected', function () { try { p.reconnect(); } catch (e) {} });
+  }
+
+  function scheduleViewRetry() {
+    if (!vActive) return;
+    clearTimeout(vTimer);
+    vTimer = setTimeout(connectView, 3000);
+  }
+
+  function teardownView() {
+    if (vPeer) { try { vPeer.destroy(); } catch (e) {} vPeer = null; }
+  }
+
+  function stopView() {
+    vActive = false;
+    clearTimeout(vTimer);
+    teardownView();
+    $('remote').srcObject = null;
+    $('connectBox').style.display = '';
+    vStatus('');
+  }
+
+  $('btnConnect').onclick = function () {
+    var code = normalize($('codeInput').value);
+    if (code.length !== 8) { vStatus('Код должен состоять из 8 символов'); return; }
+    startView(code);
+  };
+
+  // ================= Навигация =================
+  $('btnCam').onclick = startCam;
+  $('btnView').onclick = function () {
+    show('view');
+    var last = store('lastCode');
+    if (last) $('codeInput').value = pretty(last);
+  };
+  $('camBack').onclick = function () { stopCam(); show('home'); };
+  $('viewBack').onclick = function () { stopView(); show('home'); };
+
+  // Системная кнопка «Назад» (вызывается из MainActivity)
+  window.goBack = function () {
+    if (current === 'cam') { stopCam(); show('home'); return true; }
+    if (current === 'view') { stopView(); show('home'); return true; }
+    return false;
+  };
+})();
+</script>
+</body>
+</html>
